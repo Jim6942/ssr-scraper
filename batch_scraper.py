@@ -13,15 +13,16 @@ import json
 import sys
 from pathlib import Path
 
-from legal_parser import scrape
+from legal_parser import scrape, LIIClient
 
 
 def scrape_batch(citations: list[str], use_cache: bool = True) -> list[dict]:
     """Scrape multiple citations sequentially (rate-limited)."""
+    client = LIIClient()
     results: list[dict] = []
     for cit in citations:
         try:
-            result = scrape(cit, use_cache=use_cache)
+            result = scrape(cit, use_cache=use_cache, client=client)
             results.append(result)
         except Exception as e:
             results.append({"error": str(e), "citation": cit})

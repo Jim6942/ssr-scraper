@@ -13,7 +13,11 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin
 
+import warnings
+
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup, Tag
 
 # ---------------------------------------------------------------------------
@@ -23,6 +27,7 @@ BASE_URL = "https://www.law.cornell.edu"
 CACHE_DIR = Path(".cache")
 RATE_LIMIT_SECONDS = 1.0
 USER_AGENT = "USLawScraper/1.0 (Legal Research Tool)"
+CACHE_TTL_SECONDS = 7 * 24 * 3600  # 7 days
 
 # ---------------------------------------------------------------------------
 # Citation regex patterns
@@ -215,19 +220,23 @@ class LIIClient:
         self,
         cache_dir: Path = CACHE_DIR,
         rate_limit: float = RATE_LIMIT_SECONDS,
+        cache_ttl: float = CACHE_TTL_SECONDS,
     ):
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(exist_ok=True)
         self.rate_limit = rate_limit
+        self.cache_ttl = cache_ttl
         self._last_request = 0.0
         self.session = requests.Session()
         self.session.headers.update({
             "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml",
         })
+        retry = Retry(total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504])
+        self.session.mount("https://", HTTPAdapter(max_retries=retry))
 
     def _cache_path(self, url: str) -> Path:
-        key = hashlib.sha256(url.encode()).hexdigest()[:16]
+        key = hashlib.sha256(url.encode()).hexdigest()[:32]
         return self.cache_dir / f"{key}.html"
 
     def fetch(self, url: str, use_cache: bool = True) -> str:
@@ -235,7 +244,8 @@ class LIIClient:
         cache_path = self._cache_path(url)
 
         if use_cache and cache_path.exists():
-            return cache_path.read_text(encoding="utf-8")
+            if time.time() - cache_path.stat().st_mtime < self.cache_ttl:
+                return cache_path.read_text(encoding="utf-8")
 
         # Rate limit
         elapsed = time.time() - self._last_request
@@ -575,7 +585,7 @@ def _collect_all_refs(
 
 def parse_usc_page(html: str, citation: ParsedCitation, url: str) -> LegalSection:
     """Parse a US Code section page into a LegalSection."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(html, "lxml")
 
     title_el = soup.find("h1", id="page_title")
     title = title_el.get_text(strip=True) if title_el else f"26 U.S.C. § {citation.section}"
@@ -591,6 +601,8 @@ def parse_usc_page(html: str, citation: ParsedCitation, url: str) -> LegalSectio
                 prov = _parse_provision(child, section_id)
                 if prov:
                     provisions.append(prov)
+    else:
+        warnings.warn(f"No section div found for {citation.section}")
 
     sc_div = section_div.find("div", class_="sourceCredit") if section_div else None
     source_credit = _text(sc_div) if sc_div else None
@@ -614,7 +626,7 @@ def parse_usc_page(html: str, citation: ParsedCitation, url: str) -> LegalSectio
 
 def parse_cfr_page(html: str, citation: ParsedCitation, url: str) -> LegalSection:
     """Parse a CFR regulation page into a LegalSection."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(html, "lxml")
 
     title_el = soup.find("h1", id="page_title") or soup.find("h1")
     title = title_el.get_text(strip=True) if title_el else f"26 C.F.R. § {citation.section}"
@@ -626,6 +638,8 @@ def parse_cfr_page(html: str, citation: ParsedCitation, url: str) -> LegalSectio
     provisions: list[Provision] = []
     if section_div:
         provisions = _parse_cfr_provisions(section_div, section_id)
+    else:
+        warnings.warn(f"No section div found for {citation.section}")
 
     authority_div = soup.find("div", class_="authority")
     authority_xrefs: list[CrossReference] = []
@@ -666,7 +680,7 @@ def parse_cfr_page(html: str, citation: ParsedCitation, url: str) -> LegalSectio
 # Core scrape function
 # ---------------------------------------------------------------------------
 
-def scrape(citation_str: str, use_cache: bool = True) -> dict:
+def scrape(citation_str: str, use_cache: bool = True, client: Optional[LIIClient] = None) -> dict:
     """
     Scrape a legal section from Cornell LII and return structured JSON.
 
@@ -674,6 +688,7 @@ def scrape(citation_str: str, use_cache: bool = True) -> dict:
         citation_str: e.g. "Code Sec. 6707A", "Reg. § 301.6707A-1",
                       "26 U.S.C. 409A", or bare "6707A"
         use_cache: use disk cache to avoid re-fetching
+        client: shared LIIClient instance (created if not provided)
 
     Returns:
         dict with hierarchical legal structure
@@ -683,7 +698,7 @@ def scrape(citation_str: str, use_cache: bool = True) -> dict:
         raise ValueError(f"Could not parse citation: {citation_str!r}")
 
     url = build_url(citation)
-    client = LIIClient()
+    client = client or LIIClient()
 
     html = client.fetch(url, use_cache=use_cache)
 
