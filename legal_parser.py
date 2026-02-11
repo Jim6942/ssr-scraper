@@ -11,9 +11,8 @@ import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urljoin
-
 import warnings
+from urllib.parse import urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -73,6 +72,8 @@ _BC_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_MULTI_SPACE_RE = re.compile(r" {2,}")
+
 # ---------------------------------------------------------------------------
 # Data models
 # ---------------------------------------------------------------------------
@@ -98,9 +99,9 @@ class Provision:
     chapeau: Optional[str] = None
     content: Optional[str] = None
     continuation: Optional[str] = None
-    children: list = field(default_factory=list)
-    cross_references: list = field(default_factory=list)
-    defined_terms: list = field(default_factory=list)
+    children: list["Provision"] = field(default_factory=list)
+    cross_references: list[CrossReference] = field(default_factory=list)
+    defined_terms: list[DefinedTerm] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -140,12 +141,12 @@ class LegalSection:
     title: str
     type: str            # USC | CFR
     source_url: str
-    breadcrumbs: list = field(default_factory=list)
-    provisions: list = field(default_factory=list)
+    breadcrumbs: list[BreadcrumbItem] = field(default_factory=list)
+    provisions: list[Provision] = field(default_factory=list)
     source_credit: Optional[str] = None
-    notes: list = field(default_factory=list)
-    cross_references: list = field(default_factory=list)
-    defined_terms: list = field(default_factory=list)
+    notes: list[dict] = field(default_factory=list)
+    cross_references: list[CrossReference] = field(default_factory=list)
+    defined_terms: list[DefinedTerm] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -269,7 +270,7 @@ class LIIClient:
 def _text(el: Tag) -> str:
     """Extract clean text, normalising whitespace around inline elements."""
     raw = el.get_text(separator=" ", strip=True)
-    return re.sub(r" {2,}", " ", raw)
+    return _MULTI_SPACE_RE.sub(" ", raw)
 
 
 def _get_provision_type(el: Tag) -> Optional[str]:
@@ -296,11 +297,9 @@ def _extract_cross_references(el: Tag) -> list[CrossReference]:
 def _extract_defined_terms(el: Tag) -> list[DefinedTerm]:
     """Pull defined-term links from an element."""
     terms: list[DefinedTerm] = []
-    seen: set[str] = set()
     for a in el.find_all("a", class_="definedterm"):
         term = a.get_text(strip=True).strip("() ,.")
-        if term and term not in seen:
-            seen.add(term)
+        if term:
             terms.append(DefinedTerm(
                 term=term,
                 definition_url=urljoin(BASE_URL, a.get("href", "")),
@@ -308,23 +307,15 @@ def _extract_defined_terms(el: Tag) -> list[DefinedTerm]:
     return terms
 
 
-def _dedup_xrefs(refs: list[CrossReference]) -> list[CrossReference]:
-    seen: set[str] = set()
-    out: list[CrossReference] = []
-    for r in refs:
-        if r.url not in seen:
-            seen.add(r.url)
-            out.append(r)
-    return out
-
-
-def _dedup_terms(terms: list[DefinedTerm]) -> list[DefinedTerm]:
-    seen: set[str] = set()
-    out: list[DefinedTerm] = []
-    for t in terms:
-        if t.term not in seen:
-            seen.add(t.term)
-            out.append(t)
+def _dedup(items, key):
+    """Deduplicate a list by a key function, preserving order."""
+    seen = set()
+    out = []
+    for x in items:
+        k = key(x)
+        if k not in seen:
+            seen.add(k)
+            out.append(x)
     return out
 
 # ---------------------------------------------------------------------------
@@ -404,8 +395,8 @@ def _parse_provision(el: Tag, section_id: str) -> Optional[Provision]:
         content=content,
         continuation=continuation,
         children=children,
-        cross_references=_dedup_xrefs(xrefs),
-        defined_terms=_dedup_terms(terms),
+        cross_references=_dedup(xrefs, key=lambda r: r.url),
+        defined_terms=_dedup(terms, key=lambda t: t.term),
     )
 
 # ---------------------------------------------------------------------------
@@ -433,10 +424,9 @@ def _parse_cfr_provisions(container: Tag, section_id: str) -> list[Provision]:
             continue
 
         classes = el.get("class", [])
-        class_str = " ".join(classes)
 
         # --- psection-N provision ---
-        depth_match = _PSECTION_RE.search(class_str)
+        depth_match = next((m for c in classes if (m := _PSECTION_RE.search(c))), None)
         if depth_match:
             depth = int(depth_match.group(1))
             ptype = _CFR_DEPTH_TYPE.get(depth, f"level-{depth}")
@@ -466,8 +456,8 @@ def _parse_cfr_provisions(container: Tag, section_id: str) -> list[Provision]:
                 type=ptype,
                 heading=heading,
                 content=content,
-                cross_references=_dedup_xrefs(xrefs),
-                defined_terms=_dedup_terms(terms),
+                cross_references=_dedup(xrefs, key=lambda r: r.url),
+                defined_terms=_dedup(terms, key=lambda t: t.term),
             )
 
             while stack and stack[-1][0] >= depth:
@@ -571,12 +561,12 @@ def _collect_all_refs(
     """Walk the provision tree and collect all xrefs and defined terms."""
     xrefs: list[CrossReference] = []
     terms: list[DefinedTerm] = []
-    for p in provisions:
+    stack = list(provisions)
+    while stack:
+        p = stack.pop()
         xrefs.extend(p.cross_references)
         terms.extend(p.defined_terms)
-        child_x, child_t = _collect_all_refs(p.children)
-        xrefs.extend(child_x)
-        terms.extend(child_t)
+        stack.extend(p.children)
     return xrefs, terms
 
 # ---------------------------------------------------------------------------
@@ -619,8 +609,8 @@ def parse_usc_page(html: str, citation: ParsedCitation, url: str) -> LegalSectio
         provisions=provisions,
         source_credit=source_credit,
         notes=notes,
-        cross_references=_dedup_xrefs(all_xrefs),
-        defined_terms=_dedup_terms(all_terms),
+        cross_references=_dedup(all_xrefs, key=lambda r: r.url),
+        defined_terms=_dedup(all_terms, key=lambda t: t.term),
     )
 
 
@@ -672,8 +662,8 @@ def parse_cfr_page(html: str, citation: ParsedCitation, url: str) -> LegalSectio
         provisions=provisions,
         source_credit=source_credit,
         notes=notes,
-        cross_references=_dedup_xrefs(all_xrefs),
-        defined_terms=_dedup_terms(all_terms),
+        cross_references=_dedup(all_xrefs, key=lambda r: r.url),
+        defined_terms=_dedup(all_terms, key=lambda t: t.term),
     )
 
 # ---------------------------------------------------------------------------
